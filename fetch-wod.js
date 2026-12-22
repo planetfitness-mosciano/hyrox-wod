@@ -1850,11 +1850,50 @@ async function richiestaGraphql(url, corpo, bearer) {
   return { status: r.status, testo: await r.text() };
 }
 
+// Il rinnovo dell'accesso, uguale a quello del sito (letto il 22/12/2026 in
+// index-<impronta>.js e bootstrap-app-<impronta>.js): quando i dati rispondono 401
+// il sito chiama /auth/token con grant_type=refresh_token e ripete la domanda. Non
+// è un altro login: email e password non c'entrano, basta il cookie. Il 22/12 il
+// sito ha avuto sei 401 e poi quattro 200, e il bot, che al primo 401 si fermava,
+// ha lasciato gli schermi al WOD del giorno prima. Gira nel browser, come sopra.
+async function richiestaRinnovo(url) {
+  const cliente = (globalThis.__CONFIG__ || {}).VITE_APP_CLIENT_ID || 'web-platform-client';
+  const r = await fetch(new URL('/auth/token', url).toString(), {
+    method: 'POST', credentials: 'include',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', client_id: cliente }).toString(),
+    signal: AbortSignal.timeout(10000),
+  });
+  return r.status;
+}
+
+// Quante volte si ripete una domanda che ha avuto 401. La prima si ripete e basta,
+// perché il sito può aver appena rinnovato da solo; le altre dopo un rinnovo.
+const PROVE_DOPO_401 = 3;
+
+async function chiediConRinnovo(sessione, corpo) {
+  let risposta = await sessione.chiedi(sessione.url, corpo, sessione.bearer);
+  for (let prova = 1; risposta.status === 401 && prova <= PROVE_DOPO_401; prova++) {
+    let fatto = 'ripeto la domanda';
+    if (prova > 1) {
+      // Se il rinnovo non va si ripete lo stesso: decide la risposta ai dati.
+      const esito = await sessione.rinnova(sessione.url).catch(e => e.message);
+      fatto = `rinnovo dell'accesso: ${esito}`;
+    }
+    await new Promise(r => setTimeout(r, 1500 * prova));
+    risposta = await sessione.chiedi(sessione.url, corpo, sessione.bearer);
+    const riga = `401 dai dati, ${fatto} → ${risposta.status}`;
+    console.log(riga);
+    ultimaDiagnosiLogin = `${ultimaDiagnosiLogin || ''}\n${riga}`.trim();
+  }
+  return risposta;
+}
+
 async function gql(sessione, query, variables = {}) {
   const host = new URL(sessione.url).host;
   let risposta;
   try {
-    risposta = await sessione.chiedi(sessione.url, JSON.stringify({ query, variables }), sessione.bearer);
+    risposta = await chiediConRinnovo(sessione, JSON.stringify({ query, variables }));
   } catch (e) {
     // Rete, CORS o pagina chiusa: può essere di passaggio, la partenza dopo riprova.
     throw new Error(`GraphQL non raggiungibile da dentro la pagina di HYROX (${host}): ${e.message}`);
@@ -2255,6 +2294,7 @@ async function apriSessione() {
       url,
       bearer: raccolta.bearer(),
       chiedi: (indirizzo, corpo, bearer) => page.evaluate(richiestaGraphql, indirizzo, corpo, bearer),
+      rinnova: indirizzo => page.evaluate(richiestaRinnovo, indirizzo),
       chiudi: () => browser.close(),
     };
   } catch (e) {
